@@ -67,7 +67,7 @@ const server = http.createServer(async (req, res) => {
     const typeRow = (type) => page.locator("#areaPriceBody tr").filter({ has: page.getByRole("cell", { name: type, exact: true }) });
     assert.equal(await typeRow("111A").locator("td").nth(6).textContent(), "71,500");
     assert.equal(await typeRow("111DD").locator("td").nth(6).textContent(), "68,000");
-    assert.equal(await typeRow("150DA").locator("td").nth(6).textContent(), "시세 없음");
+    assert.equal(await typeRow("150DA-S1").locator("td").nth(6).textContent(), "시세 없음");
     const checkAreaHeader = async (controlsSelector) => {
       await page.evaluate(() => scrollTo(0, scrollY + document.querySelector(".area-price-table").getBoundingClientRect().top + 160));
       await page.waitForFunction(selector => {
