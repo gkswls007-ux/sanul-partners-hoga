@@ -154,6 +154,123 @@ async function init() {
   bindEvents();
   applyFilters();
   bindAreaPriceHeader();
+  bindPersonalSurvey();
+}
+
+// Only the standalone local copy embeds data. The public site reads selected files in memory.
+async function dataResponse(src, options) {
+  const local = window.sanulLocalData?.[src];
+  if (local) return { ok: true, json: async () => local };
+  return fetch(src, options);
+}
+
+function applyPersonalSurvey(data) {
+  const { meta, rows, brokerMap, realTransactions, kb } = data;
+  const check = (ok) => { if (!ok) throw new Error("세종 6생활권 조사 파일의 형식이나 건수를 확인해 주세요."); };
+  check(data.format === "sanul-6-v2" && /^\d{4}-\d\d-\d\d$/.test(meta.surveyDay) &&
+    kb.checkedDate === meta.surveyDay && Array.isArray(rows) && Array.isArray(realTransactions));
+  const names = new Set(state.unitAreas.map(u => u.complex));
+  const isDeal = r => names.has(r.complex) && r.surveyDate === meta.week && ["매매","전세","월세"].includes(r.dealType);
+  const seen = new Set();
+  const validId = id => typeof id === "string" && /^\d{8,15}$/.test(id);
+  const byId = new Map();
+  for (const row of rows) {
+    const id = row.representativeListingId;
+    check(isDeal(row) && validId(id) && !byId.has(id) && Number.isInteger(row.price) && row.price > 0);
+    check(row.dealType !== "월세" || (Number.isInteger(row.monthlyRent) && row.monthlyRent > 0 &&
+      row.convertedDeposit === row.price + row.monthlyRent * 200));
+    const info = kb.complexes[row.complex];
+    check(info.kbId === state.sejongKbPrices?.complexes?.[row.complex]?.kbId &&
+      Object.hasOwn(info.pricesByType, row.supplyArea));
+    const links = brokerMap[id].flatMap(broker => {
+      check(typeof broker.brokerName === "string" && broker.brokerName.trim());
+      return broker.individualListings.map((entry,i) => {
+        check(validId(entry.listingId) && broker.individualListingIds[i] === entry.listingId && !seen.has(entry.listingId));
+        seen.add(entry.listingId);
+        return entry.listingId;
+      });
+    });
+    check(links.length === row.brokerCount && links.includes(id));
+    byId.set(id, normalizeRow({ ...row, region: "세종" }));
+  }
+  check(seen.size === meta.ads && byId.size === Object.keys(brokerMap).length && names.size === 7);
+  for (const name of names) {
+    const counts = meta.complexes[name];
+    check(rows.filter(r => r.complex === name).length === counts.asking && counts.asking > 0 &&
+      realTransactions.filter(r => r.complex === name).length === counts.real && counts.real > 0 &&
+      Object.keys(kb.complexes[name].pricesByType).length === counts.kbTypes);
+  }
+  check(realTransactions.every(r => isDeal(r) && /^\d{4}-\d\d-\d\d$/.test(r.contractDate) &&
+    r.contractDate <= meta.surveyDay && Number.isFinite(r.exclusiveArea) && Number.isInteger(r.floor) &&
+    Number.isFinite(realTransactionChartPrice(normalizeRealTransaction(r))) && Array.isArray(r.typeCandidates)));
+  const archive = data.history || [];
+  check(archive.every(row => names.has(row.complex) && parseKoreanWeek(row.surveyDate) < parseKoreanWeek(meta.week)));
+  const previous = new Set(archive.map(row => row.surveyDate));
+  const older = state.datasets.세종.rows.filter(r => !previous.has(r.surveyDate) && parseKoreanWeek(r.surveyDate) < parseKoreanWeek(meta.week));
+  older.push(...archive.map(row => normalizeRow({...row, region:"세종"})));
+  const all = older.concat([...byId.values()]);
+  const next = {
+    rows: all, listingHistory: buildListingHistory(all),
+    realTransactions: realTransactions.map(r => normalizeRealTransaction({ ...r, region: "세종" })),
+    brokerMap: normalizeBrokerMap(brokerMap), meta: { ...meta, personal: true },
+  };
+  state.datasets.세종 = next;
+  state.sejongKbPrices = kb;
+  moveInSelections.clear();
+  activateRegion("세종");
+  fillUnitLookup();
+  document.querySelector("#surveyStatus").textContent =
+    "개인용 · " + meta.surveyDay + " · 호가 " + rows.length.toLocaleString("ko-KR") +
+    "건 · 실거래 " + realTransactions.length.toLocaleString("ko-KR") + "건 · KB 조회 완료";
+}
+
+async function openSejongSurvey(source) {
+  if (source.size !== 32) throw new Error("세종6생활권.key 파일을 선택하세요.");
+  const key = await crypto.subtle.importKey("raw", await source.arrayBuffer(), "AES-GCM", false, ["decrypt"]);
+  const response = await fetch("./data/survey-v2.bin", { cache: "no-store", credentials: "omit" });
+  if (!response.ok) throw new Error("조사 자료를 내려받지 못했습니다.");
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  const header = bytes.slice(0, 8);
+  if (new TextDecoder().decode(header) !== "Sanul6v2") throw new Error("조사 파일 형식을 확인하세요.");
+  let decrypted;
+  try {
+    decrypted = await crypto.subtle.decrypt({
+      name: "AES-GCM", iv: bytes.slice(8, 20), additionalData: header, tagLength: 128,
+    }, key, bytes.subarray(20));
+  } catch {
+    throw new Error("개인 열쇠가 맞지 않거나 조사 파일이 손상됐습니다.");
+  }
+  const stream = new Blob([decrypted]).stream().pipeThrough(new DecompressionStream("gzip"));
+  return new Response(stream).json();
+}
+
+function bindPersonalSurvey() {
+  const open = document.querySelector("#openSurvey");
+  const file = document.querySelector("#surveyFile");
+  if (window.sanulLocalData?.survey) {
+    open.hidden = true;
+    applyPersonalSurvey(window.sanulLocalData.survey);
+    return;
+  }
+  open.disabled = false;
+  open.onclick = () => file.click();
+  file.onchange = async () => {
+    const source = file.files[0];
+    if (!source) return;
+    open.disabled = true;
+    open.textContent = "확인 중…";
+    try {
+      applyPersonalSurvey(await openSejongSurvey(source));
+      open.textContent = "자료 잠그기";
+      open.onclick = () => location.reload();
+    } catch (error) {
+      open.textContent = "최신 조사 열기";
+      alert("개인 자료를 열 수 없습니다. " + error.message);
+    } finally {
+      file.value = "";
+      open.disabled = false;
+    }
+  };
 }
 
 function bindAreaPriceHeader() {
@@ -183,7 +300,7 @@ function bindAreaPriceHeader() {
 
 async function loadDataset(src, region, options = {}) {
   try {
-    const response = await fetch(src, { cache: "no-store" });
+    const response = await dataResponse(src, { cache: "no-store" });
     if (!response.ok) {
       if (options.optional) return null;
       throw new Error(`${region} 데이터를 불러오지 못했습니다.`);
@@ -240,6 +357,7 @@ function activateRegion(region, options = {}) {
 
 function updateRegionUi() {
   const isSejong = state.activeRegion === "세종";
+  document.querySelector(".survey-tools").hidden = !isSejong;
   if (el.regionEyebrow) {
     el.regionEyebrow.textContent = regionLabels[state.activeRegion]?.eyebrow || `${state.activeRegion} 호가 데이터`;
   }
@@ -249,7 +367,7 @@ function updateRegionUi() {
 
 async function loadSejongKbPrices() {
   try {
-    const response = await fetch("./data/kb-sejong.json", { cache: "no-store" });
+    const response = await dataResponse("./data/kb-sejong.json", { cache: "no-store" });
     if (!response.ok) return null;
     const snapshot = await response.json();
     return snapshot.checkedDate && snapshot.complexes ? snapshot : null;
@@ -260,7 +378,7 @@ async function loadSejongKbPrices() {
 
 async function loadFloorplans() {
   try {
-    const response = await fetch("./data/floorplans.json");
+    const response = await dataResponse("./data/floorplans.json");
     if (!response.ok) return {};
     const payload = await response.json();
     return payload.plans || {};
@@ -271,7 +389,7 @@ async function loadFloorplans() {
 
 async function loadUnitAreas() {
   try {
-    const response = await fetch("./data/unit_areas.json");
+    const response = await dataResponse("./data/unit_areas.json");
     if (!response.ok) return [];
     const payload = await response.json();
     return (payload.rows || []).map(normalizeUnitArea).filter((row) => row.complex && row.building && row.unit);
@@ -578,6 +696,7 @@ function getUnitRealTransactions(row) {
   return groupRealTransactionRows(state.realTransactions)
     .filter((group) => group.sourceRows.some((item) => {
       if (item.complex !== row.complex) return false;
+      if (item.typeCandidates) return item.typeCandidates.includes(typeName);
       const sameType = typeName && item.supplyArea === typeName;
       const sameExclusive = Number.isFinite(exclusiveArea) && Number.isFinite(item.exclusiveArea) && Math.abs(item.exclusiveArea - exclusiveArea) < 0.5;
       const samePyeong = Number.isFinite(pyeong) && Number.isFinite(item.pyeong) && Math.round(item.pyeong) === Math.round(pyeong);
@@ -594,7 +713,7 @@ function renderUnitRealTransactions(row) {
       <div class="unit-section-head">
         <div>
           <h3>최근 실거래</h3>
-          <p class="panel-note">같은 단지 · 타입 후보 또는 유사 전용면적 · 최근 ${rows.length.toLocaleString("ko-KR")}개 조건 묶음</p>
+          <p class="panel-note">${state.datasets.세종.meta.personal ? "국토교통부 · 같은 단지의 공급 타입 후보 · 최근 " + rows.length + "건" : "같은 단지 · 타입 후보 또는 유사 전용면적 · 최근 " + rows.length + "개 조건 묶음"}</p>
         </div>
       </div>
       <div class="table-scroll">
@@ -1133,7 +1252,8 @@ function matchesSelectedComplex(row) {
 }
 
 function matchesSelectedType(row) {
-  return !state.selectedTypes.size || state.selectedTypes.has(typeIdentity(row));
+  return !state.selectedTypes.size || state.selectedTypes.has(typeIdentity(row)) ||
+    row.typeCandidates?.some(supplyArea => state.selectedTypes.has(typeIdentity({ ...row, supplyArea })));
 }
 
 function typeIdentity(row) {
@@ -1540,6 +1660,11 @@ function renderRealTransactions() {
       : "현재 선택 조건에 맞는 실거래가 없습니다.";
   }
 
+  const survey = state.datasets[state.activeRegion]?.meta;
+  if (el.realTransactionNote && survey?.personal) {
+    el.realTransactionNote.textContent = "국토교통부 · " + survey.surveyDay +
+      " 조회 · 최근 3년 계약일 기준 · 해제 제외 · 공급 타입은 전용면적·층 기준 후보 · 만원";
+  }
   el.realTransactionBody.innerHTML = rows.length
     ? rows
         .map(
@@ -1563,7 +1688,8 @@ function getFilteredRealTransactions({ ignoreDate = false } = {}) {
     const matchesDate = ignoreDate || el.date.value === labels.all || row.surveyDate === el.date.value;
     const matchesComplex = matchesSelectedComplex(row);
     const matchesDeal = el.deal.value === labels.all || row.dealType === el.deal.value;
-    const matchesPyeong = el.pyeong.value === labels.all || getReportPyeongGroup(row) === el.pyeong.value;
+    const matchesPyeong = el.pyeong.value === labels.all || getReportPyeongGroup(row) === el.pyeong.value ||
+      row.pyeongCandidates?.some(pyeong => getReportPyeongGroup({ pyeong }) === el.pyeong.value);
     const matchesType = matchesSelectedType(row);
     return matchesDate && matchesComplex && matchesDeal && matchesPyeong && matchesType;
   });
@@ -1576,11 +1702,11 @@ function groupRealTransactionRows(rows) {
       && Number.isFinite(row.exclusiveArea) && Number.isFinite(row.floor)
       && Number.isFinite(realTransactionChartPrice(row));
     // This is a display group, not a unique transaction identifier.
-    const key = valid ? JSON.stringify([
+    const key = valid && !row.typeCandidates ? JSON.stringify([
       row.region || "세종", row.complex, row.dealType, row.contractDate,
       row.exclusiveArea, row.floor, row.salePrice, row.deposit, row.monthlyRent,
     ]) : `unmatched-${index}`;
-    if (!groups.has(key)) groups.set(key, { ...row, sourceRows: [], candidateTypes: [] });
+    if (!groups.has(key)) groups.set(key, { ...row, sourceRows: [], candidateTypes: [...(row.typeCandidates || [])] });
     const group = groups.get(key);
     group.sourceRows.push(row);
     if (row.supplyArea && !group.candidateTypes.includes(String(row.supplyArea))) group.candidateTypes.push(String(row.supplyArea));
@@ -1628,6 +1754,10 @@ function getContractWeek(value) {
 }
 
 function formatRealTransactionArea(row) {
+  if (row.typeCandidates) {
+    const types = row.typeCandidates.length ? "후보 " + row.typeCandidates.join(", ") : "타입 미확인";
+    return types + " / 전용 " + row.exclusiveArea + "㎡" + (row.pyeong ? " / " + row.pyeong + "평" : "");
+  }
   return [
     row.candidateTypes?.length > 1 ? `후보 ${row.candidateTypes.join(", ")}` : row.supplyArea ? `${row.supplyArea}` : "",
     Number.isFinite(row.exclusiveArea) ? `전용 ${formatPlainNumber(row.exclusiveArea)}` : "",
@@ -1835,6 +1965,18 @@ function syncFloorButtons() {
   });
 }
 
+function renderOffers(row) {
+  const dataset = state.datasets[row.region];
+  if (!dataset?.meta.personal || row.surveyDate !== dataset.meta.week) return "";
+  const brokers = dataset.brokerMap[row.representativeListingId];
+  const links = brokers.flatMap(b => b.individualListings.map(ad =>
+    '<a target="_blank" rel="noopener noreferrer" href="https://fin.land.naver.com/articles/' +
+      ad.listingId + '"><b>' + escapeHtml(b.brokerName) + '</b><span>' + escapeHtml(ad.offer) + ' ↗</span></a>'
+  ));
+  return '<details class="broker-offers"><summary>네이버 중개사 ' + brokers.length +
+    '곳 · 매물 ' + links.length + '건</summary>입주가능일은 각 매물에서 확인하세요.' + links.join("") + '</details>';
+}
+
 function renderListingCard(row) {
   const detail = [row.supplyArea ? `${row.supplyArea}타입` : "", row.pyeong ? `${row.pyeong}평` : "", row.floorGroup]
     .filter(Boolean)
@@ -1861,12 +2003,13 @@ function renderListingCard(row) {
         <div class="fact"><span>타입·평형</span><strong>${escapeHtml(detail || "-")}</strong></div>
         <div class="fact"><span>동·층</span><strong>${escapeHtml([row.building, row.floor].filter(Boolean).join(" ") || "-")}</strong></div>
         <div class="fact"><span>${pyeongPriceLabel}</span><strong>${Number.isFinite(pyeongPrice) ? Math.round(pyeongPrice).toLocaleString("ko-KR") : "-"}</strong></div>
-        <div class="fact"><span>중개수</span><strong>${row.brokerCount ? `${row.brokerCount}곳` : "-"}</strong></div>
+        <div class="fact"><span>중개 등록</span><strong>${row.brokerCount ? `${row.brokerCount}건` : "-"}</strong></div>
         <div class="fact"><span>방향</span><strong>${escapeHtml(row.direction || "-")}</strong></div>
         ${renderMoveInPicker(row)}
       </div>
       ${plan ? `<div class="listing-attributes">${escapeHtml([plan.roomsBaths ? `방/욕실 ${plan.roomsBaths}` : "", plan.householdCount ? `타입 전체 ${plan.householdCount}` : ""].filter(Boolean).join(" · "))}</div>` : ""}
       <div class="features">${escapeHtml(row.features || "특징 정보 없음")}</div>
+      ${renderOffers(row)}
       ${renderListingHistory(row)}
       <div class="card-actions">
         <button class="basket-button${inBasket ? " saved" : ""}" type="button" data-add-basket="${escapeHtml(rowKey)}">
@@ -1927,6 +2070,9 @@ function getMoveInSortKey(value) {
 function renderMoveInPicker(row) {
   const key = getListingId(row);
   const selected = moveInSelections.get(key) || state.basket.find(item => item.id === key);
+  if (state.datasets[row.region]?.meta.personal && row.surveyDate === state.datasets[row.region].meta.week && !row.moveIn) {
+    return '<div class="fact"><span>입주</span><strong>상세 확인</strong></div>';
+  }
   const options = getMoveInOptions(row);
   return `<details class="fact move-in-picker"><summary><span>입주 ▾</span><strong>${escapeHtml(selected?.selectedMoveIn || formatMoveIn(row.moveIn))}</strong></summary>
     <div class="move-in-options">${options.length ? options.map((option, index) => `<button type="button" data-move-in-row="${escapeHtml(key)}" data-move-in-option="${index}" aria-pressed="${selected?.moveInListingId === option.moveInListingId && selected?.moveInBroker === option.moveInBroker}"><strong>${escapeHtml(option.selectedMoveIn)}</strong><small>${escapeHtml(option.moveInBroker)} · ${escapeHtml(option.moveInListingId)}</small></button>`).join("") : `<p>중개사별 입주 정보가 없습니다.</p>`}
@@ -1964,6 +2110,7 @@ function renderMoveInSource(item) {
 }
 
 function formatListingCardPrice(row) {
+  if (row.offerRange && row.dealType === "월세") return escapeHtml(row.offerRange);
   const rent = row.dealType === "월세" && Number.isFinite(row.monthlyRent) ? ` / 월 ${formatPrice(row.monthlyRent)}` : "";
   const converted =
     row.dealType === "월세" && Number.isFinite(row.convertedDeposit)
@@ -2444,6 +2591,7 @@ function normalizeBrokerOption(broker = {}) {
     ? broker.individualListings
         .map((listing) => ({
           listingId: normalizeListingId(listing?.listingId),
+          offer: String(listing?.offer || ""),
           moveIn: String(listing?.moveIn || "").trim(),
           moveInCategory: String(listing?.moveInCategory || "").trim(),
         }))

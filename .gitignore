@@ -3,3 +3,9 @@ __pycache__/
 sanul-partners-hoga-deploy.zip
 _ppt_review/
 _doc_review/
+
+.survey/
+node_modules/
+개인용_호가브리핑.html
+outputs/
+*.key

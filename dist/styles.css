@@ -57,6 +57,36 @@ select {
   letter-spacing: 0;
 }
 
+.survey-tools[hidden] { display: none; }
+.survey-tools {
+  display: flex;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  align-items: center;
+  margin-top: 14px;
+  font-size: 13px;
+}
+.survey-tools button {
+  color: white;
+  border: 1px solid #ffffff99;
+  background: #0f283a66;
+  border-radius: 6px;
+  padding: 7px 12px;
+  cursor: pointer;
+}
+.survey-tools button:hover { background: #0f283acc; }
+.broker-offers { font-size: 13px; color: var(--muted); }
+.broker-offers summary { cursor: pointer; font-weight: 700; color: var(--teal); }
+.broker-offers a {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 0;
+  color: var(--blue);
+  border-bottom: 1px solid var(--line);
+}
+.broker-offers a span { flex-shrink: 0; }
+
 h1,
 h2,
 p {
@@ -1858,4 +1888,11 @@ body.modal-open {
   .signage-filter-grid {
     grid-template-columns: 1fr;
   }
+}
+
+@media (max-width: 600px) {
+  .topbar { padding: 20px; gap: 15px; }
+  .topbar h1 { font-size: clamp(21px, 6.4vw, 30px); word-break: keep-all; }
+  .topbar .source-box { display: flex; justify-content: space-between; align-items: center; width: 100%; padding: 9px 12px; }
+  .survey-tools { font-size: 12px; word-break: keep-all; }
 }
