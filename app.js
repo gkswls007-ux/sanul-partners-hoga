@@ -154,7 +154,7 @@ async function init() {
   bindEvents();
   applyFilters();
   bindAreaPriceHeader();
-  bindPersonalSurvey();
+  await bindPersonalSurvey();
 }
 
 // Only the standalone local copy embeds data. The public site reads selected files in memory.
@@ -175,7 +175,7 @@ function applyPersonalSurvey(data) {
   const validId = id => typeof id === "string" && /^\d{8,15}$/.test(id);
   const byId = new Map();
   for (const row of rows) {
-    const id = row.representativeListingId;
+    const id = listingGroupId(row);
     check(isDeal(row) && validId(id) && !byId.has(id) && Number.isInteger(row.price) && row.price > 0);
     check(row.dealType !== "월세" || (Number.isInteger(row.monthlyRent) && row.monthlyRent > 0 &&
       row.convertedDeposit === row.price + row.monthlyRent * 200));
@@ -190,7 +190,7 @@ function applyPersonalSurvey(data) {
         return entry.listingId;
       });
     });
-    check(links.length === row.brokerCount && links.includes(id));
+    check(links.length === row.brokerCount && links.includes(id) && (!row.representativeListingId || links.includes(row.representativeListingId)));
     byId.set(id, normalizeRow({ ...row, region: "세종" }));
   }
   check(seen.size === meta.ads && byId.size === Object.keys(brokerMap).length && names.size === 7);
@@ -214,19 +214,18 @@ function applyPersonalSurvey(data) {
     realTransactions: realTransactions.map(r => normalizeRealTransaction({ ...r, region: "세종" })),
     brokerMap: normalizeBrokerMap(brokerMap), meta: { ...meta, personal: true },
   };
+  for (const row of byId.values()) refreshReviewedRow(row, next.brokerMap[listingGroupId(row)]);
   state.datasets.세종 = next;
   state.sejongKbPrices = kb;
   moveInSelections.clear();
   activateRegion("세종");
   fillUnitLookup();
-  document.querySelector("#surveyStatus").textContent =
-    "개인용 · " + meta.surveyDay + " · 호가 " + rows.length.toLocaleString("ko-KR") +
-    "건 · 실거래 " + realTransactions.length.toLocaleString("ko-KR") + "건 · KB 조회 완료";
+  surveyStatus();
 }
 
 async function openSejongSurvey(source) {
   if (source.size !== 32) throw new Error("세종6생활권.key 파일을 선택하세요.");
-  const key = await crypto.subtle.importKey("raw", await source.arrayBuffer(), "AES-GCM", false, ["decrypt"]);
+  const key = await crypto.subtle.importKey("raw", await source.arrayBuffer(), "AES-GCM", false, ["decrypt", "encrypt"]);
   const response = await fetch("./data/survey-v2.bin", { cache: "no-store", credentials: "omit" });
   if (!response.ok) throw new Error("조사 자료를 내려받지 못했습니다.");
   const bytes = new Uint8Array(await response.arrayBuffer());
@@ -241,14 +240,42 @@ async function openSejongSurvey(source) {
     throw new Error("개인 열쇠가 맞지 않거나 조사 파일이 손상됐습니다.");
   }
   const stream = new Blob([decrypted]).stream().pipeThrough(new DecompressionStream("gzip"));
-  return new Response(stream).json();
+  const data = await new Response(stream).json();
+  privateReviewKey = key;
+  reviewValues = await loadDayReviews(data.meta.surveyDay);
+  return data;
 }
 
-function bindPersonalSurvey() {
+async function loadDayReviews(day) {
+  try {
+    return await restoreReviews(day);
+  } catch {
+    alert("이 브라우저에서 이전에 저장한 확인값을 읽지 못했습니다. 원본만 표시합니다. 새로 저장하면 이 날짜의 기존 확인값이 대체됩니다.");
+    return {};
+  }
+}
+
+async function bindPersonalSurvey() {
+  el.listingGrid.addEventListener("click", saveReviewedOffer);
   const open = document.querySelector("#openSurvey");
   const file = document.querySelector("#surveyFile");
+  const exportButton = document.createElement("button");
+  exportButton.type = "button";
+  exportButton.textContent = "확인값 내보내기";
+  exportButton.title = "이 브라우저에서 직접 확인한 내역을 암호화해 내려받습니다.";
+  exportButton.hidden = true;
+  exportButton.id = "exportReviews";
+  open.after(exportButton);
+  exportButton.onclick = () => {
+    const day = state.datasets.세종.meta.surveyDay;
+    const stored = localStorage.getItem(reviewStorageName(day));
+    if (!privateReviewKey || !stored || !Object.keys(reviewValues).length) return;
+    downloadBlob(new Blob([Uint8Array.from(atob(stored), c => c.charCodeAt(0))],
+      {type:"application/octet-stream"}), "reviews-" + day + ".bin");
+  };
   if (window.sanulLocalData?.survey) {
     open.hidden = true;
+    reviewValues = await loadDayReviews(window.sanulLocalData.survey.meta.surveyDay);
     applyPersonalSurvey(window.sanulLocalData.survey);
     return;
   }
@@ -1267,7 +1294,8 @@ function matchesListingFilters(row, { ignoreDate = false, ignoreDeal = false } =
   const matchesDeal = ignoreDeal || el.deal.value === labels.all || row.dealType === el.deal.value;
   const matchesPyeong = el.pyeong.value === labels.all || row.pyeongGroup === el.pyeong.value;
   const matchesType = matchesSelectedType(row);
-  const haystack = [row.complex, row.supplyArea, row.building, row.floor, row.features, row.moveIn, row.direction, row.representativeListingId]
+  const haystack = [row.complex, row.supplyArea, row.building, row.floor, row.features, row.moveIn, row.direction, row.representativeListingId,
+    row.listingGroupId, row.historyId, query && row.listingGroupId ? getBrokerOptions(row).flatMap(b => [b.brokerName,...b.individualListingIds]).join(" ") : ""]
     .filter(Boolean)
     .join(" ")
     .toLowerCase();
@@ -1902,7 +1930,8 @@ function matchesAdvancedFilters(row) {
 }
 
 function listingHistoryKey(row) {
-  return row.representativeListingId ? JSON.stringify([row.region || "세종", row.complex, row.dealType, row.representativeListingId]) : null;
+  const id = row.historyId || row.representativeListingId;
+  return id ? JSON.stringify([row.region || "세종", row.complex, row.dealType, id]) : null;
 }
 
 function buildListingHistory(rows) {
@@ -1939,7 +1968,7 @@ function renderListingHistory(row) {
   if (!history.length) return "";
   const delta = getListingPriceChange(row);
   const change = delta === null ? "비교 자료 없음" : delta === 0 ? "금액 변동 없음" : `직전 관측 대비 ${delta > 0 ? "+" : "-"}${formatPrice(Math.abs(delta))}만원${row.dealType === "월세" ? " (환산)" : ""}`;
-  return `<details class="listing-history"><summary>조사 이력 · ${history.length}주 <span>${change}</span></summary><table class="summary-table"><caption>같은 대표매물번호 · 금액 단위 만원</caption><thead><tr><th>조사 주차</th><th>호가 / 보증금·월세</th></tr></thead><tbody>${[...history].reverse().map((item) => `<tr><td>${escapeHtml(item.surveyDate)}</td><td>${formatPrice(item.price)}${item.dealType === "월세" ? ` / 월 ${formatPrice(item.monthlyRent)}` : ""}</td></tr>`).join("")}</tbody></table></details>`;
+  return `<details class="listing-history"><summary>조사 이력 · ${history.length}주 <span>${change}</span></summary><table class="summary-table"><caption>공통 매물번호 기준 · 금액 단위 만원</caption><thead><tr><th>조사 주차</th><th>호가 / 보증금·월세</th></tr></thead><tbody>${[...history].reverse().map((item) => `<tr><td>${escapeHtml(item.surveyDate)}</td><td>${formatPrice(item.price)}${item.dealType === "월세" ? ` / 월 ${formatPrice(item.monthlyRent)}` : ""}</td></tr>`).join("")}</tbody></table></details>`;
 }
 
 function toggleFloorFilter(value) {
@@ -1965,16 +1994,187 @@ function syncFloorButtons() {
   });
 }
 
+const listingGroupId = row => row.listingGroupId || row.representativeListingId;
+let privateReviewKey;
+let reviewValues = {};
+let savingReview = false;
+
+function reviewStorageName(day) {
+  return "sanul6-review:" + day + (privateReviewKey ? ":encrypted" : ":local");
+}
+
+async function restoreReviews(day) {
+  const name = reviewStorageName(day);
+  const saved = localStorage.getItem(name);
+  if (!saved) return {};
+  if (!privateReviewKey) return JSON.parse(saved);
+  const bytes = Uint8Array.from(atob(saved), c => c.charCodeAt(0));
+  const plain = await crypto.subtle.decrypt({
+    name: "AES-GCM", iv: bytes.slice(0, 12), additionalData: new TextEncoder().encode(name),
+  }, privateReviewKey, bytes.slice(12));
+  return JSON.parse(new TextDecoder().decode(plain));
+}
+
+async function persistReviews(day, values) {
+  const name = reviewStorageName(day);
+  let saved = JSON.stringify(values);
+  if (privateReviewKey) {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const cipher = await crypto.subtle.encrypt({
+      name: "AES-GCM", iv, additionalData: new TextEncoder().encode(name),
+    }, privateReviewKey, new TextEncoder().encode(saved));
+    const bytes = new Uint8Array(12 + cipher.byteLength);
+    bytes.set(iv);
+    bytes.set(new Uint8Array(cipher), 12);
+    let binary = "";
+    for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+    saved = btoa(binary);
+  }
+  localStorage.setItem(name, saved);
+}
+
+function refreshReviewedRow(row, brokers) {
+  const group = listingGroupId(row);
+  const ads = brokers.flatMap(b => b.individualListings);
+  row.sourceRepresentative ??= row.representativeListingId || "";
+  const rep = reviewValues["rep/" + group];
+  row.representativeListingId = row.sourceRepresentative || (ads.some(a => a.listingId === rep) ? rep : "");
+  row.representativeSource = row.sourceRepresentative ? row.representativeSource : row.representativeListingId ? "직접 확인" : "미확인";
+  for (const b of brokers) {
+    for (const a of b.individualListings) {
+      a.sourceMoveIn ??= a.moveIn;
+      const input = reviewValues[a.listingId];
+      a.moveIn = input?.office === b.brokerName && typeof input.value === "string" ? input.value : a.sourceMoveIn;
+      a.moveInCategory = !a.moveIn ? "미확인" : /즉시/.test(a.moveIn) ? "즉시입주" :
+        /협의/.test(a.moveIn) ? "협의" : /월|^\d{4}-/.test(a.moveIn) ? "날짜지정" : "기타";
+    }
+  }
+  const known = ads.map(a => a.moveIn).filter(Boolean);
+  row.moveInConfirmed = known.length;
+  row.moveIn = new Set(known).size > 1 ? "중개사별 상이" : known.length === ads.length ? known[0] : "";
+}
+
+function surveyStatus() {
+  const dataset = state.datasets.세종;
+  document.querySelector("#exportReviews").hidden = !privateReviewKey || !Object.keys(reviewValues).length;
+  const week = dataset.rows.filter(r => r.surveyDate === dataset.meta.week);
+  const count = week.reduce((sum,r) => sum + r.moveInConfirmed, 0);
+  document.querySelector("#surveyStatus").textContent =
+    "개인용 · " + dataset.meta.surveyDay + " · 호가 " + week.length.toLocaleString("ko-KR") +
+    "건 · 실거래 " + dataset.realTransactions.length.toLocaleString("ko-KR") +
+    "건 · 대표번호 " + week.filter(r => r.representativeListingId).length +
+    "건 · 입주 확인 " + count.toLocaleString("ko-KR") + "/" + dataset.meta.ads.toLocaleString("ko-KR") + "건";
+}
+
+function normalizeReviewDate(input) {
+  const value = input.trim().replace(/\s+/g, " ").replace(/협의\s*가능/g, "협의가능").replace(/즉시\s*입주/g, "즉시입주");
+  const match = value.match(/^(\d{4})[-./년]\s*(\d{1,2})[-./월]\s*(\d{1,2})[.일]?\s*(협의가능)?$/);
+  if (!match) return /^(?:=|정보없음|미확인|일부 확인|중개사별 상이)/.test(value) ? null :
+    value.replace(/(\d{4}년)\s*0?(\d{1,2})월\s*(초순|중순|하순)/, "$1 $2월 $3");
+  const [, y, m, d, negotiable] = match;
+  const date = new Date(+y, +m - 1, +d);
+  if (date.getFullYear() !== +y || date.getMonth() !== +m - 1 || date.getDate() !== +d) return null;
+  return `${y}년 ${+m}월 ${+d}일` + (negotiable ? " 협의가능" : "");
+}
+
+async function saveReviewedOffer(event) {
+  const button = event.target.closest("button[data-review-action]");
+  if (!button || savingReview) return;
+  const container = button.closest(".broker-offers");
+  const group = container.dataset.group;
+  const data = state.datasets.세종;
+  const row = data.rows.find(r => r.surveyDate === data.meta.week && listingGroupId(r) === group);
+  if (!data.meta.personal || !row) return;
+  const unit = button.closest(".offer-unit");
+  const id = unit.dataset.ad;
+  const brokers = data.brokerMap[group];
+  const office = brokers.find(b => b.individualListingIds.includes(id));
+  if (!office) return;
+  const action = button.dataset.reviewAction;
+  const entry = unit.querySelector("input");
+  const next = {...reviewValues};
+  if (action === "rep") {
+    if (row.sourceRepresentative) return;
+    if (!confirm(id + "번을 이번 조사 대표매물번호로 확인하셨나요?")) return;
+    next["rep/" + group] = id;
+  } else if (action === "remove-rep") {
+    delete next["rep/" + group];
+  } else if (action === "reset") {
+    delete next[id];
+  } else {
+    const value = normalizeReviewDate(entry.value);
+    if (value === null) {
+      alert("입주가능일을 확인해 주세요. 예) 2027년 1월 15일 협의가능");
+      entry.focus();
+      return;
+    }
+    if (!value || /^(미확인|-|중개사별 상이)$/.test(value)) {
+      entry.focus();
+      return;
+    }
+    next[id] = {office: office.brokerName, value};
+  }
+  savingReview = true;
+  try {
+    await persistReviews(data.meta.surveyDay, next);
+  } catch {
+    alert("이 브라우저에 저장할 수 없습니다. 이전 확인값은 그대로 유지됩니다.");
+    return;
+  } finally { savingReview = false; }
+  reviewValues = next;
+  refreshReviewedRow(row, brokers);
+  const key = getListingId(row);
+  const selected = moveInSelections.get(key);
+  if (["save","reset"].includes(action) && selected?.moveInListingId === id) moveInSelections.delete(key);
+  const basket = state.basket.find(r => r.id === key && r.surveyDate === row.surveyDate);
+  if (basket) {
+    basket.brokerOptions = getBrokerOptions(row);
+    basket.moveIn = row.moveIn;
+    basket.representativeListingId = row.representativeListingId;
+    if (["save","reset"].includes(action) && basket.moveInListingId === id) Object.assign(basket, {selectedMoveIn:"",moveInBroker:"",moveInListingId:""});
+    saveWork();
+    renderWorkLists();
+  }
+  surveyStatus();
+  const card = container.closest(".listing-card");
+  const top = unit.getBoundingClientRect().top;
+  card.outerHTML = renderListingCard(row);
+  const updated = el.listingGrid.querySelector('.broker-offers[data-group="' + group + '"]');
+  if (updated) {
+    updated.open = true;
+    const current = updated.querySelector('[data-ad="' + id + '"]');
+    window.scrollBy(0, current.getBoundingClientRect().top - top);
+    current.querySelector("input").focus({preventScroll:true});
+  }
+}
+
 function renderOffers(row) {
   const dataset = state.datasets[row.region];
   if (!dataset?.meta.personal || row.surveyDate !== dataset.meta.week) return "";
-  const brokers = dataset.brokerMap[row.representativeListingId];
-  const links = brokers.flatMap(b => b.individualListings.map(ad =>
-    '<a target="_blank" rel="noopener noreferrer" href="https://fin.land.naver.com/articles/' +
-      ad.listingId + '"><b>' + escapeHtml(b.brokerName) + '</b><span>' + escapeHtml(ad.offer) + ' ↗</span></a>'
-  ));
-  return '<details class="broker-offers"><summary>네이버 중개사 ' + brokers.length +
-    '곳 · 매물 ' + links.length + '건</summary>입주가능일은 각 매물에서 확인하세요.' + links.join("") + '</details>';
+  const group = listingGroupId(row);
+  const brokers = dataset.brokerMap[group];
+  const links = brokers.flatMap(b => b.individualListings.map(ad => {
+    const id = ad.listingId;
+    const prior = ad.previousMoveIn ? '<small>이전 ' + escapeHtml(ad.previousDate) + ' · ' + escapeHtml(ad.previousMoveIn) + '</small>' : "";
+    const repAction = row.sourceRepresentative ? "" : row.representativeListingId === id ?
+      '<button type="button" data-review-action="remove-rep">대표 취소</button>' :
+      '<button type="button" data-review-action="rep">대표로 확인</button>';
+    return '<div class="offer-unit" data-ad="' + id + '"><a target="_blank" rel="noopener noreferrer" href="https://fin.land.naver.com/articles/' +
+      id + '"><b>' + escapeHtml(b.brokerName) + '</b><span>' + escapeHtml(ad.offer) + ' ↗</span></a>' +
+      '<div>' + (row.representativeListingId === id ? '대표 · ' : '') + id + ' · <strong>' + escapeHtml(ad.moveIn || "입주 미확인") + '</strong></div>' + prior +
+      '<div class="offer-edit"><input aria-label="입주가능일 ' + id + '" maxlength="100" placeholder="예) 즉시입주 협의가능" value="' +
+      escapeHtml(ad.moveIn) + '"><button type="button" data-review-action="save">입주 저장</button></div>' +
+      (reviewValues[id] ? '<button type="button" data-review-action="reset">입력 취소</button>' : '') + repAction + '</div>';
+  }));
+  return '<details class="broker-offers" data-group="' + group + '"><summary>중개사 ' + brokers.length +
+    '곳 · 입주 확인 ' + row.moveInConfirmed + '/' + links.length + '건</summary>' +
+    '<p>대표번호 ' + escapeHtml(row.representativeListingId || "미확인") +
+    ' · 중개사명을 누르면 매물 상세가 열립니다. 직접 확인한 값은 이 브라우저에만 저장됩니다.</p>' + links.join("") + '</details>';
+}
+
+function featureCaption(row) {
+  return row.featureSource && row.featureSource !== "대표 설명"
+    ? [row.featureSource, row.featureListingId].filter(Boolean).join(" · ") : "";
 }
 
 function renderListingCard(row) {
@@ -2008,7 +2208,7 @@ function renderListingCard(row) {
         ${renderMoveInPicker(row)}
       </div>
       ${plan ? `<div class="listing-attributes">${escapeHtml([plan.roomsBaths ? `방/욕실 ${plan.roomsBaths}` : "", plan.householdCount ? `타입 전체 ${plan.householdCount}` : ""].filter(Boolean).join(" · "))}</div>` : ""}
-      <div class="features">${escapeHtml(row.features || "특징 정보 없음")}</div>
+      <div class="features">${featureCaption(row) ? `<small>${escapeHtml(featureCaption(row))}</small>` : ""}${escapeHtml(row.features || "특징 정보 없음")}</div>
       ${renderOffers(row)}
       ${renderListingHistory(row)}
       <div class="card-actions">
@@ -2069,23 +2269,25 @@ function getMoveInSortKey(value) {
 
 function renderMoveInPicker(row) {
   const key = getListingId(row);
-  const selected = moveInSelections.get(key) || state.basket.find(item => item.id === key);
-  if (state.datasets[row.region]?.meta.personal && row.surveyDate === state.datasets[row.region].meta.week && !row.moveIn) {
-    return '<div class="fact"><span>입주</span><strong>상세 확인</strong></div>';
-  }
+  const candidate = moveInSelections.get(key) || state.basket.find(item => item.id === key && item.surveyDate === row.surveyDate);
+  const selected = candidate?.surveyDate === row.surveyDate ? candidate : null;
+  const partial = Number.isInteger(row.moveInConfirmed) && row.moveInConfirmed < row.brokerCount;
+  const label = row.moveIn || (partial ? (row.moveInConfirmed ? "일부 확인" : "미확인") : formatMoveIn(row.moveIn));
+  const progress = partial ? ` (${row.moveInConfirmed}/${row.brokerCount})` : "";
   const options = getMoveInOptions(row);
-  return `<details class="fact move-in-picker"><summary><span>입주 ▾</span><strong>${escapeHtml(selected?.selectedMoveIn || formatMoveIn(row.moveIn))}</strong></summary>
+  if (partial && !options.length) return `<div class="fact"><span>입주</span><strong>${escapeHtml(label + progress)}</strong></div>`;
+  return `<details class="fact move-in-picker"><summary><span>입주 ▾</span><strong>${escapeHtml((selected?.selectedMoveIn || label) + progress)}</strong></summary>
     <div class="move-in-options">${options.length ? options.map((option, index) => `<button type="button" data-move-in-row="${escapeHtml(key)}" data-move-in-option="${index}" aria-pressed="${selected?.moveInListingId === option.moveInListingId && selected?.moveInBroker === option.moveInBroker}"><strong>${escapeHtml(option.selectedMoveIn)}</strong><small>${escapeHtml(option.moveInBroker)} · ${escapeHtml(option.moveInListingId)}</small></button>`).join("") : `<p>중개사별 입주 정보가 없습니다.</p>`}
     <button type="button" data-move-in-row="${escapeHtml(key)}" data-move-in-option="-1">선택 해제</button></div></details>`;
 }
 
 function selectListingMoveIn(key, index) {
-  const row = state.rows.find(item => getListingId(item) === key);
+  const row = state.filtered.find(item => getListingId(item) === key && getMoveInOptions(item).length);
   if (!row) return;
   const selection = index === -1 ? { selectedMoveIn: "", moveInBroker: "", moveInListingId: "" } : getMoveInOptions(row)[index];
   if (!selection) return;
-  moveInSelections.set(key, { ...selection });
-  const saved = state.basket.find(item => item.id === key);
+  moveInSelections.set(key, { ...selection, surveyDate: row.surveyDate });
+  const saved = state.basket.find(item => item.id === key && item.surveyDate === row.surveyDate);
   if (saved) {
     Object.assign(saved, selection);
     saveWork();
@@ -2103,7 +2305,7 @@ function getCustomerMoveIn(item) {
 
 function renderMoveInSource(item) {
   if (!item.selectedMoveIn) return "";
-  const current = getMoveInOptions({ region: item.region, representativeListingId: item.representativeListingId });
+  const current = getMoveInOptions({ region: item.region, listingGroupId: item.listingGroupId, representativeListingId: item.representativeListingId });
   const match = current.find(option => option.moveInListingId === item.moveInListingId && option.moveInBroker === item.moveInBroker);
   const changed = !match || match.selectedMoveIn !== item.selectedMoveIn;
   return `<small class="move-in-source">입주일 출처: ${escapeHtml(item.moveInBroker)} · ${escapeHtml(item.moveInListingId)}${changed ? " · 최신 자료와 차이 있음, 재확인 필요" : ""}</small>`;
@@ -2125,7 +2327,7 @@ function getFloorplanKey(row) {
 
 function getListingId(row) {
   const region = row.region || "세종";
-  if (row.representativeListingId) return `${region}-rep-${row.representativeListingId}`;
+  if (listingGroupId(row)) return `${region}-rep-${listingGroupId(row)}`;
   return `${region}-listing-${[
     row.surveyDate,
     row.complex,
@@ -2216,7 +2418,7 @@ function backupWork() {
 function validateWorkBackup(payload) {
   if (payload?.format !== "hoga-work" || payload.version !== 1 || !Array.isArray(payload.basket) || !Array.isArray(payload.contacts)) throw new Error("호가앱 목록 백업 파일이 아닙니다.");
   if (payload.basket.length + payload.contacts.length > 20000) throw new Error("백업 항목 수가 너무 많습니다.");
-  const strings = ["id", "region", "surveyDate", "complex", "dealType", "supplyArea", "pyeongGroup", "building", "floor", "floorGroup", "features", "moveIn", "direction", "representativeListingId", "contactId", "customerName", "customerPhone", "brokerName", "savedAt", "status", "memo"];
+  const strings = ["id", "region", "surveyDate", "complex", "dealType", "supplyArea", "pyeongGroup", "building", "floor", "floorGroup", "features", "moveIn", "direction", "listingGroupId", "representativeListingId", "contactId", "customerName", "customerPhone", "brokerName", "savedAt", "status", "memo"];
   const numbers = ["exclusiveArea", "pyeong", "price", "monthlyRent", "convertedDeposit", "pricePerPyeong", "brokerCount"];
   strings.push("selectedMoveIn", "moveInBroker", "moveInListingId");
   const clean = (item, contact) => {
@@ -2430,13 +2632,14 @@ function toSavedListing(row) {
     monthlyRent: row.monthlyRent,
     pricePerPyeong: row.pricePerPyeong,
     brokerCount: row.brokerCount,
-    features: row.features,
+    features: featureCaption(row) ? [featureCaption(row), row.features].join(" · ") : row.features,
     moveIn: row.moveIn,
     direction: row.direction,
+    listingGroupId: listingGroupId(row),
     representativeListingId: row.representativeListingId,
     convertedDeposit: row.convertedDeposit,
     brokerOptions: getBrokerOptions(row),
-    ...(moveInSelections.get(getListingId(row)) || {}),
+    ...(moveInSelections.get(getListingId(row))?.surveyDate === row.surveyDate ? moveInSelections.get(getListingId(row)) : {}),
   };
 }
 
@@ -2564,7 +2767,8 @@ function renderContactItem(item) {
 
 function getBrokerOptions(item) {
   const dataset = state.datasets[item.region || "세종"];
-  const source = item.brokerOptions ?? dataset?.brokerMap?.[item.representativeListingId] ?? [];
+  const archived = dataset?.meta?.personal && item.surveyDate && item.surveyDate !== dataset.meta.week;
+  const source = item.brokerOptions ?? (archived ? [] : dataset?.brokerMap?.[listingGroupId(item)]) ?? [];
   const options = source.map(normalizeBrokerOption);
   if (item.brokerName && !options.some((broker) => broker.brokerName === item.brokerName)) {
     options.push(normalizeBrokerOption({
@@ -2592,6 +2796,8 @@ function normalizeBrokerOption(broker = {}) {
         .map((listing) => ({
           listingId: normalizeListingId(listing?.listingId),
           offer: String(listing?.offer || ""),
+          previousMoveIn: String(listing?.previousMoveIn || ""),
+          previousDate: String(listing?.previousDate || ""),
           moveIn: String(listing?.moveIn || "").trim(),
           moveInCategory: String(listing?.moveInCategory || "").trim(),
         }))
@@ -2609,6 +2815,7 @@ function getContactMoveIn(item) {
   const broker = getBrokerOptions(item).find((option) => option.brokerName === item.brokerName);
   const listings = broker?.individualListings?.length ? broker.individualListings : item.individualListings || [];
   const known = listings.filter((listing) => listing.moveIn);
+  if (known.length < listings.length) return "";
   if (!known.length) return item.moveIn;
   const unique = [...new Set(known.map((listing) => listing.moveIn))];
   if (unique.length === 1) return unique[0];
@@ -3313,7 +3520,7 @@ async function renderCustomerDocListing(item, index) {
         <tr><th>타입/평형</th><td>${escapeHtml(formatAreaDetail(item))}</td><th>동/층</th><td>${escapeHtml([item.building, item.floor].filter(Boolean).join(" ") || "-")}</td></tr>
         <tr><th>방향</th><td>${escapeHtml(item.direction || "-")}</td><th>입주가능일</th><td>${escapeHtml(formatMoveIn(getCustomerMoveIn(item)))}</td></tr>
       </table>
-      <div class="features">${escapeHtml(item.features || "특징 정보 없음")}</div>
+      <div class="features">${featureCaption(row) ? `<small>${escapeHtml(featureCaption(row))}</small>` : ""}${escapeHtml(item.features || "특징 정보 없음")}</div>
       ${
         planImages.length
           ? `<div class="plans">${planImages
