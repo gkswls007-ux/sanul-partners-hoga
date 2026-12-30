@@ -2273,12 +2273,30 @@ function renderMoveInPicker(row) {
   const selected = candidate?.surveyDate === row.surveyDate ? candidate : null;
   const partial = Number.isInteger(row.moveInConfirmed) && row.moveInConfirmed < row.brokerCount;
   const label = row.moveIn || (partial ? (row.moveInConfirmed ? "일부 확인" : "미확인") : formatMoveIn(row.moveIn));
-  const progress = partial ? ` (${row.moveInConfirmed}/${row.brokerCount})` : "";
+  const progress = partial ? " (" + row.moveInConfirmed + "/" + row.brokerCount + ")" : "";
   const options = getMoveInOptions(row);
-  if (partial && !options.length) return `<div class="fact"><span>입주</span><strong>${escapeHtml(label + progress)}</strong></div>`;
-  return `<details class="fact move-in-picker"><summary><span>입주 ▾</span><strong>${escapeHtml((selected?.selectedMoveIn || label) + progress)}</strong></summary>
-    <div class="move-in-options">${options.length ? options.map((option, index) => `<button type="button" data-move-in-row="${escapeHtml(key)}" data-move-in-option="${index}" aria-pressed="${selected?.moveInListingId === option.moveInListingId && selected?.moveInBroker === option.moveInBroker}"><strong>${escapeHtml(option.selectedMoveIn)}</strong><small>${escapeHtml(option.moveInBroker)} · ${escapeHtml(option.moveInListingId)}</small></button>`).join("") : `<p>중개사별 입주 정보가 없습니다.</p>`}
-    <button type="button" data-move-in-row="${escapeHtml(key)}" data-move-in-option="-1">선택 해제</button></div></details>`;
+  const unavailable = partial ? getBrokerOptions(row).flatMap(broker => broker.individualListings
+    .filter(ad => !ad.moveIn)
+    .map(ad => ({ name: broker.brokerName, id: ad.listingId }))) : [];
+  if (partial && !options.length && !unavailable.length) {
+    return '<div class="fact"><span>입주</span><strong>' + escapeHtml(label + progress) + '</strong></div>';
+  }
+
+  const availableItems = options.map((option, index) => {
+    const pressed = selected?.moveInListingId === option.moveInListingId && selected?.moveInBroker === option.moveInBroker;
+    return '<button type="button" data-move-in-row="' + escapeHtml(key) + '" data-move-in-option="' + index
+      + '" aria-pressed="' + pressed + '"><strong>' + escapeHtml(option.selectedMoveIn) + '</strong><small>'
+      + escapeHtml(option.moveInBroker) + ' · ' + escapeHtml(option.moveInListingId) + '</small></button>';
+  }).join("");
+  const missingItems = unavailable.map(item => '<div class="move-in-unconfirmed"><strong>미확인</strong><small>'
+    + escapeHtml(item.name) + ' · ' + escapeHtml(item.id) + '</small></div>').join("");
+  const clear = options.length
+    ? '<button type="button" data-move-in-row="' + escapeHtml(key) + '" data-move-in-option="-1">선택 해제</button>'
+    : "";
+  return '<details class="fact move-in-picker"><summary><span>입주 ▾</span><strong>'
+    + escapeHtml((selected?.selectedMoveIn || label) + progress) + '</strong></summary>'
+    + '<div class="move-in-options">' + ((availableItems + missingItems) || '<p>중개사별 입주 정보가 없습니다.</p>')
+    + clear + '</div></details>';
 }
 
 function selectListingMoveIn(key, index) {
