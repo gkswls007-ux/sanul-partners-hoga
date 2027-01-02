@@ -157,7 +157,7 @@ async function init() {
   await bindPersonalSurvey();
 }
 
-// Only the standalone local copy embeds data. The public site reads selected files in memory.
+// Only the standalone local copy embeds the private survey.
 async function dataResponse(src, options) {
   const local = window.sanulLocalData?.[src];
   if (local) return { ok: true, json: async () => local };
@@ -223,9 +223,7 @@ function applyPersonalSurvey(data) {
   surveyStatus();
 }
 
-async function openSejongSurvey(source) {
-  if (source.size !== 32) throw new Error("세종6생활권.key 파일을 선택하세요.");
-  const key = await crypto.subtle.importKey("raw", await source.arrayBuffer(), "AES-GCM", false, ["decrypt", "encrypt"]);
+async function openSejongSurvey(key) {
   const response = await fetch("./data/survey-v2.bin", { cache: "no-store", credentials: "omit" });
   if (!response.ok) throw new Error("조사 자료를 내려받지 못했습니다.");
   const bytes = new Uint8Array(await response.arrayBuffer());
@@ -240,10 +238,30 @@ async function openSejongSurvey(source) {
     throw new Error("개인 열쇠가 맞지 않거나 조사 파일이 손상됐습니다.");
   }
   const stream = new Blob([decrypted]).stream().pipeThrough(new DecompressionStream("gzip"));
-  const data = await new Response(stream).json();
-  privateReviewKey = key;
-  reviewValues = await loadDayReviews(data.meta.surveyDay);
-  return data;
+  return new Response(stream).json();
+}
+
+function storedSurveyKey(action, key) {
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open("sanul-hoga-survey", 1);
+    open.onupgradeneeded = () => open.result.createObjectStore("keys");
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result;
+      const transaction = db.transaction("keys", action === "get" ? "readonly" : "readwrite");
+      const keys = transaction.objectStore("keys");
+      // IndexedDB can store the non-extractable CryptoKey without storing the key file bytes.
+      const request = action === "get" ? keys.get("sejong") : action === "put" ? keys.put(key, "sejong") : keys.delete("sejong");
+      transaction.oncomplete = () => {
+        db.close();
+        resolve(request.result);
+      };
+      transaction.onabort = () => {
+        db.close();
+        reject(transaction.error);
+      };
+    };
+  });
 }
 
 async function loadDayReviews(day) {
@@ -259,6 +277,7 @@ async function bindPersonalSurvey() {
   el.listingGrid.addEventListener("click", saveReviewedOffer);
   const open = document.querySelector("#openSurvey");
   const file = document.querySelector("#surveyFile");
+  const status = document.querySelector("#surveyStatus");
   const exportButton = document.createElement("button");
   exportButton.type = "button";
   exportButton.textContent = "확인값 내보내기";
@@ -279,25 +298,73 @@ async function bindPersonalSurvey() {
     applyPersonalSurvey(window.sanulLocalData.survey);
     return;
   }
-  open.disabled = false;
-  open.onclick = () => file.click();
+  let savedKey = false;
+  function offerRegistration(message) {
+    open.textContent = "열쇠 등록";
+    open.disabled = false;
+    open.onclick = () => file.click();
+    if (message) status.textContent = message;
+  }
+  async function unlock(key) {
+    const data = await openSejongSurvey(key);
+    privateReviewKey = key;
+    try {
+      reviewValues = await loadDayReviews(data.meta.surveyDay);
+      applyPersonalSurvey(data);
+    } catch (error) {
+      privateReviewKey = undefined;
+      reviewValues = {};
+      throw error;
+    }
+    open.textContent = "자료 잠그기";
+    open.onclick = async () => {
+      open.disabled = true;
+      try {
+        if (savedKey) await storedSurveyKey("delete");
+        location.reload();
+      } catch {
+        open.disabled = false;
+        alert("이 브라우저에서 저장한 열쇠를 지우지 못했습니다.");
+      }
+    };
+  }
   file.onchange = async () => {
     const source = file.files[0];
     if (!source) return;
     open.disabled = true;
     open.textContent = "확인 중…";
     try {
-      applyPersonalSurvey(await openSejongSurvey(source));
-      open.textContent = "자료 잠그기";
-      open.onclick = () => location.reload();
+      if (source.size !== 32) throw new Error("세종6생활권.key 파일을 선택하세요.");
+      const key = await crypto.subtle.importKey("raw", await source.arrayBuffer(), "AES-GCM", false, ["decrypt", "encrypt"]);
+      await unlock(key);
+      try {
+        await storedSurveyKey("put", key);
+        savedKey = true;
+      } catch {
+        status.textContent += " · 이 브라우저에서 열쇠를 저장하지 못했습니다.";
+      }
     } catch (error) {
-      open.textContent = "최신 조사 열기";
+      offerRegistration();
       alert("개인 자료를 열 수 없습니다. " + error.message);
     } finally {
       file.value = "";
       open.disabled = false;
     }
   };
+
+  const key = await storedSurveyKey("get").catch(() => null);
+  if (!key) {
+    offerRegistration();
+    return;
+  }
+  savedKey = true;
+  status.textContent = "최신 조사 자료를 여는 중입니다.";
+  try {
+    await unlock(key);
+    open.disabled = false;
+  } catch {
+    offerRegistration("최신 조사를 자동으로 열 수 없습니다. 새로고침하거나 열쇠를 다시 등록하세요.");
+  }
 }
 
 function bindAreaPriceHeader() {
